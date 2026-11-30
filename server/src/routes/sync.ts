@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { db, DATA_DIR } from "../db.js";
 import { getSettings } from "../config.js";
-import { syncAssets, syncSingleAsset, fetchAssetImage, refreshDuplicatesSafe, ImmichError } from "../immich.js";
+import { syncAssets, syncSingleAsset, fetchAssetImage, fetchAssetOriginal, refreshDuplicatesSafe, ImmichError } from "../immich.js";
 import { enqueueNewPhotos, applyGroupDedupNow } from "../queue.js";
 import { localDedupAfterSync } from "../localDedup.js";
 import { verifyPublicImageUrl } from "../publicImage.js";
@@ -132,25 +132,61 @@ export default async function syncRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
-  /** 图片代理：服务端带 x-api-key 从 Immich 拉流返回，带内存缓存 */
+  /**
+   * 图片代理：服务端带 x-api-key 从 Immich 拉流返回，带内存缓存。
+   * variant：默认（未传）漫画化完成后返回漫画图，否则原图；
+   *   original = 强制 Immich 原图；cartoon = 强制漫画图（未漫画化 404）。
+   * download=1：按附件下发。variant=original 时拉 Immich 原始文件（不缓存）；
+   *   variant=cartoon 时下发本地漫画 JPEG。文件名取原文件名（去扩展名）。
+   */
   app.get<{
     Params: { id: string };
-    Querystring: { size?: string };
+    Querystring: { size?: string; variant?: string; download?: string };
   }>("/api/assets/:id/image", async (req, reply) => {
     const photo = db
-      .prepare("SELECT immichId, cartoonImage FROM photos WHERE id = ?")
-      .get(Number(req.params.id)) as { immichId: string; cartoonImage: string | null } | undefined;
+      .prepare("SELECT immichId, fileName, cartoonImage FROM photos WHERE id = ?")
+      .get(Number(req.params.id)) as
+      | { immichId: string; fileName: string | null; cartoonImage: string | null }
+      | undefined;
     if (!photo) return reply.code(404).send({ error: "photo not found" });
-    // 漫画化完成后优先返回本地生成的漫画图（不进 Immich 图片缓存，便于重新装裱后立即生效）
-    if (photo.cartoonImage) {
+
+    const variant = req.query.variant === "original" || req.query.variant === "cartoon"
+      ? req.query.variant
+      : "default";
+    const download = req.query.download === "1";
+    // 附件文件名：保留原名（原始文件保留扩展名，漫画图改 .jpg）；非 ASCII 名走 RFC 5987
+    const baseName = (photo.fileName ?? `photo-${req.params.id}`).replace(/\.[^.]+$/, "");
+    const origExt = (photo.fileName?.match(/\.[^.]+$/)?.[0] ?? ".jpg").toLowerCase();
+    const attach = (name: string): string =>
+      `attachment; filename="photo-${req.params.id}.jpg"; filename*=UTF-8''${encodeURIComponent(name)}`;
+
+    if (variant === "cartoon" || (variant === "default" && photo.cartoonImage)) {
+      if (!photo.cartoonImage) return reply.code(404).send({ error: "未漫画化" });
       const file = path.join(DATA_DIR, "cartoon", path.basename(photo.cartoonImage));
       try {
         const buffer = fs.readFileSync(file);
+        if (download) reply.header("Content-Disposition", attach(`${baseName}-cartoon.jpg`));
         return reply.header("Cache-Control", "no-cache").type("image/jpeg").send(buffer);
       } catch {
-        // 文件丢失则回退原图
+        if (variant === "cartoon") return reply.code(404).send({ error: "漫画图文件丢失" });
+        // 默认模式：文件丢失则回退原图
       }
     }
+
+    // 下载原图：拉 Immich 原始文件（含 HEIC 等原始格式），不经缓存
+    if (download && variant === "original") {
+      try {
+        const img = await fetchAssetOriginal(getSettings(), photo.immichId);
+        reply.header("Content-Disposition", attach(`${baseName}${origExt}`));
+        return reply.type(img.contentType).send(img.buffer);
+      } catch (e) {
+        if (e instanceof ImmichError) {
+          return reply.code(502).send({ error: e.message });
+        }
+        throw e;
+      }
+    }
+
     const size = req.query.size === "thumbnail" ? "thumbnail" : "preview";
     const cacheKey = `${photo.immichId}:${size}`;
     const cached = cacheGet(cacheKey);

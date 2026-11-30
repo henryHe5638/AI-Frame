@@ -307,8 +307,18 @@ export async function fetchAssetImage(
   return { buffer: Buffer.from(arrayBuf), contentType };
 }
 
-export async function fetchAssetImageBase64(
+/** 拉取 Immich 原始文件（下载原图用；不缓存，避免大文件常驻内存） */
+export async function fetchAssetOriginal(
   settings: Settings,
+  assetId: string
+): Promise<{ buffer: Buffer; contentType: string }> {
+  const res = await immichFetch(settings, `/api/assets/${assetId}/original`);
+  const contentType = res.headers.get("content-type") ?? "application/octet-stream";
+  const arrayBuf = await res.arrayBuffer();
+  return { buffer: Buffer.from(arrayBuf), contentType };
+}
+
+export async function fetchAssetImageBase64(  settings: Settings,
   assetId: string,
   size: "preview" | "thumbnail" = "preview"
 ): Promise<string> {

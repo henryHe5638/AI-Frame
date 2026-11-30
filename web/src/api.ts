@@ -349,6 +349,17 @@ export function fetchPhotoIndex(params: {
   return request(`/api/photos/index?${q.toString()}`);
 }
 
+/**
+ * 原图 / 漫画原图直链（preview 尺寸）。
+ * download=true 时服务端按附件下发：original 拉 Immich 原始文件（保留原扩展名），
+ * cartoon 下发本地漫画 JPEG。
+ */
+export function assetImageUrl(id: number, variant: "original" | "cartoon", download = false): string {
+  const q = new URLSearchParams({ size: "preview", variant });
+  if (download) q.set("download", "1");
+  return `/api/assets/${id}/image?${q.toString()}`;
+}
+
 /** 手动触发单张照片漫画化（可附画风描述），不入队 AI 决策流程、不受频率配额限制 */
 export function cartoonizePhoto(id: number, cartoonPrompt?: string): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(`/api/photos/${id}/cartoonize`, {

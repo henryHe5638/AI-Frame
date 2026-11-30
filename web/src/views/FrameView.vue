@@ -7,6 +7,7 @@ import {
   fetchSettings,
   votePhoto,
   fetchPhotoInfo,
+  assetImageUrl,
   type FrameFit,
   type HudLayout,
   type Photo,
@@ -81,6 +82,40 @@ const showCalendar = computed(() => settings.value?.frameShowCalendar ?? false);
 const current = computed<Photo | null>(
   () => photos.value[index.value % Math.max(1, photos.value.length)] ?? null
 );
+
+/* ---------------- 看原图 / 漫画原图（按钮或点击画面） ----------------
+ * 点击画面循环切换：装裱图 → 原图 → 漫画原图（仅已漫画化）→ 装裱图；
+ * 控制条上的「原图」「漫画」按钮直接切换对应视图，再点恢复装裱图。
+ * 显示期间轮播计时冻结，不会因到点切换而打断查看。
+ */
+const peekVariant = ref<"original" | "cartoon" | null>(null);
+
+const peekUrl = computed(() =>
+  current.value && peekVariant.value ? assetImageUrl(current.value.id, peekVariant.value) : null
+);
+
+function cyclePeek(): void {
+  const p = current.value;
+  if (!p) return;
+  if (peekVariant.value === null) peekVariant.value = "original";
+  else if (peekVariant.value === "original" && p.cartoon) peekVariant.value = "cartoon";
+  else peekVariant.value = null;
+}
+
+/** 按钮切换：点当前已显示的变体 = 恢复装裱图 */
+function togglePeek(v: "original" | "cartoon"): void {
+  peekVariant.value = peekVariant.value === v ? null : v;
+  show();
+}
+
+/** 点击画面切换原图/漫画图；落在控制条、浮层、时钟日历等区域时不触发 */
+function onPhotoClick(e: MouseEvent): void {
+  if (editing.value) return;
+  const el = e.target as HTMLElement | null;
+  if (el?.closest("button, .controls, .vote-picker, .info-wrap, .hud, .layout-hint")) return;
+  cyclePeek();
+  show();
+}
 
 /* ---------------- 轮播位置记忆 ---------------- */
 
@@ -218,9 +253,9 @@ function show(): void {
 const TICK_MS = 100;
 let elapsed = 0;
 
-/** 100ms 心跳：推进进度条，到点切下一张；暂停时静止 */
+/** 100ms 心跳：推进进度条，到点切下一张；暂停或按住看原图时静止 */
 function tick(): void {
-  if (paused.value || photos.value.length === 0) return;
+  if (paused.value || peekVariant.value || photos.value.length === 0) return;
   elapsed += TICK_MS;
   if (elapsed >= intervalMs.value) {
     next(1);
@@ -644,7 +679,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="frame-view" :class="{ 'is-idle': !visible }" @mousemove="show" @pointerdown="show">
+  <div class="frame-view" :class="{ 'is-idle': !visible }" @mousemove="show" @pointerdown="show" @click="onPhotoClick">
     <Transition name="ambient">
       <div
         v-if="current"
@@ -658,6 +693,13 @@ onBeforeUnmount(() => {
     <Transition name="slidefade">
       <div v-if="current" :key="current.id" class="slide" :class="`fit-${fit}`">
         <ArtFrame :photo="current" size="preview" eager :fit="fit" />
+      </div>
+    </Transition>
+
+    <Transition name="fade">
+      <div v-if="peekUrl" class="peek-overlay">
+        <img class="peek-img" :src="peekUrl" alt="" draggable="false" />
+        <span class="peek-label">{{ peekVariant === "cartoon" ? "漫画原图" : "原图" }}（点击画面返回装裱图）</span>
       </div>
     </Transition>
 
@@ -880,6 +922,20 @@ onBeforeUnmount(() => {
         <span v-if="photos.length" class="counter">
           {{ (index % photos.length) + 1 }} / {{ photos.length }}
         </span>
+        <button
+          class="ctrl ctrl--peek"
+          :class="{ active: peekVariant === 'original' }"
+          :disabled="!current"
+          aria-label="看原图"
+          @click="togglePeek('original')"
+        >原图</button>
+        <button
+          v-if="current?.cartoon"
+          class="ctrl ctrl--peek"
+          :class="{ active: peekVariant === 'cartoon' }"
+          aria-label="看漫画原图"
+          @click="togglePeek('cartoon')"
+        >漫画</button>
         <div class="progress">
           <span :style="{ width: `${progress * 100}%` }" />
         </div>
@@ -1344,6 +1400,45 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.08em;
   color: rgba(255, 255, 255, 0.52);
+}
+/* 看原图/漫画图按钮：文字小胶囊，与其它圆形图标按钮区分 */
+.ctrl--peek {
+  width: auto;
+  padding: 0 12px;
+  font-size: 13px;
+  letter-spacing: 0.05em;
+}
+/* 原图覆盖层：高于时钟/日历 HUD 与控制条（z 20），横屏下浮层不再遮挡原图 */
+.peek-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: #060607;
+}
+/* 绝对定位撑满覆盖层 + contain。
+   不能用 grid place-items 居中：隐式 auto 轨道会让 width/height:100% 变成不定百分比，
+   img 盒退回 intrinsic 尺寸（如 2590×2160），object-fit 在超大盒内失效，
+   横屏下看起来就像被「填充」裁切（实测复现） */
+.peek-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+}
+.peek-label {
+  position: absolute;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgba(14, 14, 16, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 12px;
+  pointer-events: none;
 }
 .progress {
   position: absolute;

@@ -14,6 +14,7 @@ import {
   regeneratePhoto,
   reauditPhoto,
   recomposePhoto,
+  assetImageUrl,
   syncImmich,
   votePhoto,
   type Photo,
@@ -686,6 +687,8 @@ function openDetail(p: Photo): void {
   infoOpen.value = false;
   photoInfo.value = null;
   navDir.value = 0;
+  peekVariant.value = null;
+  resetZoom();
 }
 
 /* ---------------- 详情信息面板（右上角 i 开关，位置信息按需拉取） ---------------- */
@@ -766,23 +769,161 @@ async function gotoOffset(off: number): Promise<void> {
   }
 }
 
-/* 触摸滑动翻页：水平位移超过 60px 且主导方向为水平时触发 */
+/* ---------------- 查看器缩放（双指捏合 / Ctrl+滚轮 / 拖动平移 / 双击） ----------------
+ * zoom 作用于装裱图与原图覆盖层（同一 transform）；放大到 >1 时单指拖动平移、
+ * 翻页手势暂停，回到 1 时复位。切照片 / 关闭详情时重置。
+ */
+const vZoom = ref(1);
+const panX = ref(0);
+const panY = ref(0);
+const viewerEl = ref<HTMLElement | null>(null);
+
+const zoomTransform = computed(() =>
+  vZoom.value <= 1 ? undefined : `translate(${panX.value}px, ${panY.value}px) scale(${vZoom.value})`
+);
+
+function resetZoom(): void {
+  vZoom.value = 1;
+  panX.value = 0;
+  panY.value = 0;
+}
+
+/** 以 (fx,fy) 为焦点缩放（transform-origin 为各自元素中心，内容均居中于查看器，直接用查看器中心） */
+function zoomAt(fx: number, fy: number, ratio: number): void {
+  const el = viewerEl.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const nz = Math.min(6, Math.max(1, vZoom.value * ratio));
+  if (nz === vZoom.value) return;
+  const r = nz / vZoom.value;
+  panX.value = fx - cx - (fx - cx - panX.value) * r;
+  panY.value = fy - cy - (fy - cy - panY.value) * r;
+  vZoom.value = nz;
+  if (nz === 1) {
+    panX.value = 0;
+    panY.value = 0;
+  }
+}
+
+/** Ctrl+滚轮（含触控板双指捏合，浏览器上报为 ctrl+wheel）缩放；需非 passive 监听才能 preventDefault */
+function onViewerWheel(e: WheelEvent): void {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0018));
+}
+
+/** 双击：放大到 2.5x（点击处为焦点） / 还原 */
+function onViewerDblclick(e: MouseEvent): void {
+  if ((e.target as HTMLElement).closest("button, .viewer-info")) return;
+  // 触屏的轻点双击已处理过（原生 dblclick 紧随其后），忽略避免重复缩放
+  if (Date.now() - lastDoubleTapAt < 400) return;
+  zoomAt(e.clientX, e.clientY, vZoom.value > 1 ? 1 / vZoom.value : 2.5);
+}
+
+/* 触摸滑动翻页：水平位移超过 60px 且主导方向为水平时触发；放大时单指拖动为平移 */
 let swipeX = 0;
 let swipeY = 0;
 let swiping = false;
 
+const viewerPointers = new Map<number, { x: number; y: number }>();
+/** 双指上一次间距（>0 表示正处于捏合中） */
+let pinchPrev = 0;
+/** 单指平移的上一次位置 */
+let panLast: { x: number; y: number } | null = null;
+/** 上一次轻点的时间与位置（触屏双击检测） */
+let lastTap: { t: number; x: number; y: number } = { t: 0, x: 0, y: 0 };
+/** 手动双击刚处理完的时间戳：抑制紧随其后的原生 dblclick，防止还原后又被放大 */
+let lastDoubleTapAt = 0;
+
 function onViewerPointerDown(e: PointerEvent): void {
   if ((e.target as HTMLElement).closest("button, .viewer-info")) return;
+  (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+  viewerPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (viewerPointers.size === 2) {
+    const [a, b] = [...viewerPointers.values()] as [{ x: number; y: number }, { x: number; y: number }];
+    pinchPrev = Math.hypot(a.x - b.x, a.y - b.y);
+    swiping = false;
+    panLast = null;
+    return;
+  }
   swipeX = e.clientX;
   swipeY = e.clientY;
   swiping = true;
+  panLast = { x: e.clientX, y: e.clientY };
+}
+
+function onViewerPointerMove(e: PointerEvent): void {
+  const p = viewerPointers.get(e.pointerId);
+  if (!p) return;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (viewerPointers.size === 2) {
+    const [a, b] = [...viewerPointers.values()] as [{ x: number; y: number }, { x: number; y: number }];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchPrev > 0 && dist > 0) {
+      zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, dist / pinchPrev);
+    }
+    pinchPrev = dist;
+    return;
+  }
+  // 单指：已放大时拖动平移（此时不翻页）
+  if (vZoom.value > 1 && panLast) {
+    panX.value += e.clientX - panLast.x;
+    panY.value += e.clientY - panLast.y;
+    panLast = { x: e.clientX, y: e.clientY };
+  }
 }
 
 function onViewerPointerUp(e: PointerEvent): void {
+  viewerPointers.delete(e.pointerId);
+  if (viewerPointers.size === 1) {
+    // 双指退回单指：清捏合基准，剩余手指转为平移起点
+    pinchPrev = 0;
+    const rest = [...viewerPointers.values()][0];
+    panLast = rest ? { x: rest.x, y: rest.y } : null;
+    if (rest) {
+      swipeX = rest.x;
+      swipeY = rest.y;
+    }
+    return;
+  }
+  if (pinchPrev > 0) {
+    // 捏合结束：不触发轻点/翻页
+    pinchPrev = 0;
+    swiping = false;
+    panLast = null;
+    return;
+  }
   if (!swiping) return;
   swiping = false;
+  panLast = null;
   const dx = e.clientX - swipeX;
   const dy = e.clientY - swipeY;
+  // 轻点（位移很小）
+  if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+    // 双击还原 / 双击放大（触屏不一定触发 dblclick，手动检测）
+    const nowT = Date.now();
+    if (
+      lastTap.t > 0 &&
+      nowT - lastTap.t < 320 &&
+      Math.abs(e.clientX - lastTap.x) < 30 &&
+      Math.abs(e.clientY - lastTap.y) < 30
+    ) {
+      lastTap.t = 0;
+      lastDoubleTapAt = Date.now();
+      zoomAt(e.clientX, e.clientY, vZoom.value > 1 ? 1 / vZoom.value : 2.5);
+      return;
+    }
+    lastTap = { t: nowT, x: e.clientX, y: e.clientY };
+    // 放大时禁用点击切换原图（避免平移后的轻点误触）
+    if (vZoom.value > 1) return;
+    cyclePeek();
+    return;
+  }
+  // 放大时横向位移已被用作平移，不翻页
+  if (vZoom.value > 1) return;
   if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy)) return;
   void gotoOffset(dx < 0 ? 1 : -1);
 }
@@ -990,6 +1131,34 @@ function onKeydown(e: KeyboardEvent): void {
   if (e.key === "Escape" && selectMode.value) clearSelection();
 }
 
+/* ---------------- 看原图 / 漫画原图（按钮或点击画面） ---------------- */
+
+/** 点击画面循环切换：装裱图 → 原图 → 漫画原图（仅已漫画化）→ 装裱图；按钮直接切换 */
+const peekVariant = ref<"original" | "cartoon" | null>(null);
+
+const peekUrl = computed(() =>
+  detail.value && peekVariant.value ? assetImageUrl(detail.value.id, peekVariant.value) : null
+);
+
+/** 点击 / 轻点画面循环切换：装裱图 → 原图 → 漫画原图（仅已漫画化）→ 装裱图 */
+function cyclePeek(): void {
+  const p = detail.value;
+  if (!p) return;
+  if (peekVariant.value === null) peekVariant.value = "original";
+  else if (peekVariant.value === "original" && p.cartoon) peekVariant.value = "cartoon";
+  else peekVariant.value = null;
+}
+
+/** 按钮切换：点当前已显示的变体 = 恢复装裱图 */
+function togglePeek(v: "original" | "cartoon"): void {
+  peekVariant.value = peekVariant.value === v ? null : v;
+}
+
+/** 详情页下载直链（服务端按附件下发） */
+function downloadUrl(variant: "original" | "cartoon"): string {
+  return detail.value ? assetImageUrl(detail.value.id, variant, true) : "";
+}
+
 /** 把服务端返回的照片合并回缓存与详情，并在不再匹配筛选时移除 */
 function applyUpdated(items: Photo[]): void {
   const remove: number[] = [];
@@ -1144,6 +1313,11 @@ onMounted(() => {
       updateScrollState();
     }
   });
+  // Ctrl+滚轮缩放必须非 passive 才能 preventDefault（Vue 模板事件默认 passive），手动挂到查看器上
+  watch(viewerEl, (el, prev) => {
+    prev?.removeEventListener("wheel", onViewerWheel);
+    el?.addEventListener("wheel", onViewerWheel, { passive: false });
+  });
   pollTimer = window.setInterval(() => {
     void loadQueue();
     void loadStats();
@@ -1160,6 +1334,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("pointercancel", endDragSelect);
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("resize", updateScrollState);
+  viewerEl.value?.removeEventListener("wheel", onViewerWheel);
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
   resizeObserver?.disconnect();
 });
@@ -1393,12 +1568,17 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div
         v-if="detail"
+        ref="viewerEl"
         class="viewer"
+        :style="{ touchAction: vZoom > 1 ? 'none' : undefined }"
         @pointerdown="onViewerPointerDown"
+        @pointermove="onViewerPointerMove"
         @pointerup="onViewerPointerUp"
+        @pointercancel="onViewerPointerUp"
+        @dblclick="onViewerDblclick"
       >
         <Transition :name="navDir === 0 ? 'img-fade' : navDir > 0 ? 'img-next' : 'img-prev'" mode="out-in">
-          <div :key="detail.id" class="viewer-art" :style="modalArtStyle">
+          <div :key="detail.id" class="viewer-art" :style="[modalArtStyle, { transform: zoomTransform }]">
             <ArtFrame :photo="detail" size="preview" eager />
           </div>
         </Transition>
@@ -1415,7 +1595,27 @@ onBeforeUnmount(() => {
           @click.stop="gotoOffset(1)"
         >›</button>
         <span class="viewer-name">{{ detail.fileName ?? `照片 #${detail.id}` }}</span>
+        <Transition name="fade">
+          <!-- 信息面板打开时让出画面：面板层级低于原图覆盖层，同时显示会互相遮挡 -->
+          <div v-if="peekUrl && !infoOpen" class="peek-overlay">
+            <img class="peek-img" :src="peekUrl" alt="" :style="{ transform: zoomTransform }" draggable="false" />
+        <span class="peek-label">{{ peekVariant === "cartoon" ? "漫画原图" : "原图" }}（点击画面或按钮返回装裱图）</span>
+          </div>
+        </Transition>
         <div class="viewer-topbar">
+          <button
+            class="viewer-btn viewer-peek-btn"
+            :class="{ active: peekVariant === 'original' }"
+            title="看原图（再点一次返回装裱图）"
+            @click="togglePeek('original')"
+          >原图</button>
+          <button
+            v-if="detail.cartoon"
+            class="viewer-btn viewer-peek-btn"
+            :class="{ active: peekVariant === 'cartoon' }"
+            title="看漫画原图（再点一次返回装裱图）"
+            @click="togglePeek('cartoon')"
+          >漫画</button>
           <button
             class="viewer-btn"
             :class="{ active: infoOpen }"
@@ -1594,6 +1794,19 @@ onBeforeUnmount(() => {
                 >
                   {{ downloading ? "渲染中…" : "下载装裱图" }}
                 </button>
+                <a
+                  class="download-link"
+                  :href="downloadUrl('original')"
+                  title="下载 Immich 原始文件（保留原始格式）"
+                  >下载原图</a
+                >
+                <a
+                  v-if="detail.cartoon"
+                  class="download-link"
+                  :href="downloadUrl('cartoon')"
+                  title="下载漫画化生成的 JPEG"
+                  >下载漫画原图</a
+                >
                 <span v-if="detailMsg" class="hint">{{ detailMsg }}</span>
               </div>
             </div>
@@ -2081,11 +2294,65 @@ onBeforeUnmount(() => {
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
   pointer-events: none;
 }
+/* 看原图/漫画图按钮：文字胶囊，沿用 viewer-btn 毛玻璃风格 */
+.viewer-peek-btn {
+  width: auto;
+  padding: 0 12px;
+  font-size: 13px;
+  letter-spacing: 0.05em;
+}
+/* 原图覆盖层：盖在装裱图之上（信息面板 z 2 之下），松开即消失 */
+.peek-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: #060607;
+}
+.peek-img {
+  /* 绝对定位撑满覆盖层 + contain。
+     不能用 grid place-items 居中：隐式 auto 轨道会让 width/height:100% 变成不定百分比，
+     img 盒退回 intrinsic 尺寸，object-fit 失效，横屏下原图像被「填充」裁切（实测复现） */
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+}
+.peek-label {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6);
+  border: 1px solid var(--border);
+  color: rgba(230, 232, 238, 0.75);
+  font-size: 12px;
+  pointer-events: none;
+}
+/* 下载直链样式与按钮对齐 */
+.download-link {
+  padding: 6px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.download-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .viewer-topbar {
   position: absolute;
   top: 12px;
   right: 16px;
-  z-index: 3;
+  /* 高于原图覆盖层（z 4）：看原图时「原图/漫画/信息」按钮仍可点 */
+  z-index: 5;
   display: flex;
   gap: 8px;
 }
