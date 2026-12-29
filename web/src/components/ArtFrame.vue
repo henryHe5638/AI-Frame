@@ -361,6 +361,7 @@ const textStyle = computed<Record<string, string>>(() => {
             class="photo"
             :src="src"
             :loading="eager ? 'eager' : 'lazy'"
+            decoding="async"
             alt=""
             :style="imgStyle"
             draggable="false"

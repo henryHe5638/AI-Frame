@@ -167,6 +167,8 @@ export interface Settings {
   frameCalendarLayout?: HudLayout | null;
   framePreferAspect?: boolean;
   frameIntervalSec: number;
+  /** 那年今日幻灯片自动播放间隔（秒） */
+  memorySlideSec?: number;
   /** 高德地图 JS API key / 安全密钥（轮播页信息卡地图；空则退回静态瓦片） */
   amapKey?: string;
   amapSecurityCode?: string;
@@ -301,6 +303,7 @@ export function fetchPhotos(params: {
   order?: "asc" | "desc";
   page: number;
   pageSize: number;
+  signal?: AbortSignal;
 }): Promise<PhotoList> {
   const q = new URLSearchParams();
   q.set("status", params.status);
@@ -312,7 +315,7 @@ export function fetchPhotos(params: {
   if (params.order) q.set("order", params.order);
   q.set("page", String(params.page));
   q.set("pageSize", String(params.pageSize));
-  return request<PhotoList>(`/api/photos?${q.toString()}`);
+  return request<PhotoList>(`/api/photos?${q.toString()}`, { signal: params.signal });
 }
 
 export function fetchStats(): Promise<Stats> {
@@ -326,6 +329,8 @@ export interface PhotoIndexItem {
   t: string | null;
   w: number | null;
   h: number | null;
+  /** 内容版本号（漫画图=cartoonedAt，原图=updatedAt），用于图片 URL 长缓存 */
+  v?: string | null;
 }
 
 /** 与 fetchPhotos 同筛选同排序的全量轻量索引（无分页） */
@@ -354,9 +359,15 @@ export function fetchPhotoIndex(params: {
  * download=true 时服务端按附件下发：original 拉 Immich 原始文件（保留原扩展名），
  * cartoon 下发本地漫画 JPEG。
  */
-export function assetImageUrl(id: number, variant: "original" | "cartoon", download = false): string {
+export function assetImageUrl(
+  id: number,
+  variant: "original" | "cartoon",
+  download = false,
+  v?: string | null
+): string {
   const q = new URLSearchParams({ size: "preview", variant });
   if (download) q.set("download", "1");
+  if (v) q.set("v", v);
   return `/api/assets/${id}/image?${q.toString()}`;
 }
 
@@ -437,6 +448,33 @@ export interface PhotoInfo {
 
 export function fetchPhotoInfo(id: number): Promise<PhotoInfo> {
   return request<PhotoInfo>(`/api/photos/${id}/info`);
+}
+
+/** 那年今日（单张展示）：往年今天通过的照片里选出的最高分一张（当天固定） */
+export interface MemoriesToday {
+  /** 今天的月日（MM-DD） */
+  date: string;
+  item: { year: string; photo: Photo } | null;
+}
+
+export function fetchMemoriesToday(): Promise<MemoriesToday> {
+  return request<MemoriesToday>("/api/memories/today");
+}
+
+/** 那年今日（照片墙卡片）：往年今天所有通过的照片按年分组 */
+export interface MemoriesYear {
+  year: string;
+  count: number;
+  /** 当年得分最高的照片 id（卡片封面） */
+  coverId: number;
+  /** 当年全部照片 id（按拍摄时间升序，幻灯片顺序） */
+  ids: number[];
+  /** 当年全部照片（同样按拍摄时间升序，含装裱指令与评分，用于渲染装裱与配文） */
+  photos: Photo[];
+}
+
+export function fetchMemoriesYears(): Promise<{ date: string; years: MemoriesYear[] }> {
+  return request<{ date: string; years: MemoriesYear[] }>("/api/memories/today/years");
 }
 
 export function fetchSettings(): Promise<Settings> {

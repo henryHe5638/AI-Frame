@@ -3,7 +3,7 @@ import { computed, ref } from "vue";
 import { useRoute } from "vue-router";
 
 const route = useRoute();
-const isFrame = computed(() => route.path === "/frame");
+const isFrame = computed(() => route.path === "/frame" || route.path === "/memories");
 const isLogin = computed(() => route.path === "/login");
 
 /* ---------------- 亮 / 暗主题 ---------------- */
@@ -33,6 +33,7 @@ function toggleTheme(): void {
       <div class="links">
         <router-link to="/" :class="{ active: route.path === '/' }">照片墙</router-link>
         <router-link to="/queue" :class="{ active: route.path === '/queue' }">队列</router-link>
+        <router-link to="/memories" :class="{ active: route.path === '/memories' }">那年今日</router-link>
         <router-link to="/frame" :class="{ active: route.path === '/frame' }">轮播</router-link>
         <router-link to="/settings" :class="{ active: route.path === '/settings' }">设置</router-link>
       </div>

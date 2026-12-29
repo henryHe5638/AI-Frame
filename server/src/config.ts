@@ -521,6 +521,8 @@ export const settingsSchema = z.object({
   framePreferAspect: z.boolean().default(true),
   /** 轮播自动切换间隔（秒） */
   frameIntervalSec: z.number().int().min(2).max(3600).default(10),
+  /** 那年今日幻灯片自动播放间隔（秒） */
+  memorySlideSec: z.number().int().min(2).max(3600).default(4),
   /** 高德地图 JS API key（轮播页照片定位用；空则用无 key 的静态瓦片兜底） */
   amapKey: z.string().default(""),
   /** 高德 key 对应的安全密钥（JS API 2.0 必需） */
@@ -576,6 +578,7 @@ export type SettingsPatch = Partial<{
   frameCalendarLayout: HudLayout | null;
   framePreferAspect: boolean;
   frameIntervalSec: number;
+  memorySlideSec: number;
   amapKey: string;
   amapSecurityCode: string;
   dedupEnabled: boolean;

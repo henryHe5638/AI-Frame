@@ -8,9 +8,14 @@ import { enqueueNewPhotos, applyGroupDedupNow } from "../queue.js";
 import { localDedupAfterSync } from "../localDedup.js";
 import { verifyPublicImageUrl } from "../publicImage.js";
 
-/** 内存 LRU（简单 Map，上限 50 条：手机端批量浏览时降低服务端常驻内存） */
+/**
+ * 内存 LRU（Map 按插入序即最旧在前）。上限按字节算：
+ * Immich 并发读缩略图受机械盘随机 IO 限制（实测 12 并发每张 ~2.4s），
+ * 缓存命中是唯一稳定快的路径；NAS 内存充足，给 512MB。
+ */
 const imageCache = new Map<string, { buffer: Buffer; contentType: string }>();
-const IMAGE_CACHE_MAX = 50;
+let imageCacheBytes = 0;
+const IMAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024;
 
 function cacheGet(key: string): { buffer: Buffer; contentType: string } | undefined {
   const v = imageCache.get(key);
@@ -22,11 +27,102 @@ function cacheGet(key: string): { buffer: Buffer; contentType: string } | undefi
 }
 
 function cacheSet(key: string, value: { buffer: Buffer; contentType: string }): void {
-  if (imageCache.size >= IMAGE_CACHE_MAX) {
+  const size = value.buffer.length;
+  if (size > IMAGE_CACHE_MAX_BYTES) return; // 单条超限不缓存
+  while (imageCacheBytes + size > IMAGE_CACHE_MAX_BYTES && imageCache.size > 0) {
     const oldest = imageCache.keys().next().value;
-    if (oldest !== undefined) imageCache.delete(oldest);
+    if (oldest === undefined) break;
+    imageCacheBytes -= imageCache.get(oldest)!.buffer.length;
+    imageCache.delete(oldest);
   }
   imageCache.set(key, value);
+  imageCacheBytes += size;
+}
+
+/* ---------------- 缩略图磁盘缓存 + 回源并发控制 ----------------
+ * 瓶颈在 Immich 从机械盘随机读：并发越高单张越慢（实测 12 并发每张 ~2.4s），
+ * 且缩略图内容不可变。策略：内存 → 磁盘 → Immich（限 4 并发回源，同图请求合并），
+ * 每张图一生只回源一次，之后内存/磁盘命中都是毫秒级。
+ */
+const THUMB_CACHE_DIR = path.join(DATA_DIR, "thumb-cache");
+const EXT_BY_MIME: Record<string, string> = {
+  "image/webp": "webp",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+};
+const THUMB_EXTS = ["webp", "jpg", "png"];
+
+function thumbCacheFile(key: string, ext: string): string {
+  // key 是 uuid:size 形态，直接作文件名安全；统一替换非安全字符兜底
+  return path.join(THUMB_CACHE_DIR, `${key.replace(/[^\w-]/g, "_")}.${ext}`);
+}
+
+async function diskCacheGet(key: string): Promise<{ buffer: Buffer; contentType: string } | undefined> {
+  for (const ext of THUMB_EXTS) {
+    try {
+      const buffer = await fs.promises.readFile(thumbCacheFile(key, ext));
+      return { buffer, contentType: `image/${ext === "jpg" ? "jpeg" : ext}` };
+    } catch {
+      /* 不存在则尝试下一种扩展名 */
+    }
+  }
+  return undefined;
+}
+
+async function diskCacheSet(key: string, value: { buffer: Buffer; contentType: string }): Promise<void> {
+  const ext = EXT_BY_MIME[value.contentType];
+  if (!ext) return;
+  try {
+    await fs.promises.mkdir(THUMB_CACHE_DIR, { recursive: true });
+    await fs.promises.writeFile(thumbCacheFile(key, ext), value.buffer);
+  } catch {
+    /* 磁盘缓存尽力而为，失败不影响响应 */
+  }
+}
+
+/** Immich 回源并发上限：磁盘随机读是瓶颈，排队比一拥而上总耗时更短、单张更可预期 */
+const IMMICH_FETCH_CONCURRENCY = 4;
+let immichInflight = 0;
+const immichWaiters: Array<() => void> = [];
+
+async function withImmichSlot<T>(fn: () => Promise<T>): Promise<T> {
+  while (immichInflight >= IMMICH_FETCH_CONCURRENCY) {
+    await new Promise<void>((resolve) => immichWaiters.push(resolve));
+  }
+  immichInflight++;
+  try {
+    return await fn();
+  } finally {
+    immichInflight--;
+    immichWaiters.shift()?.();
+  }
+}
+
+/** 同一 key 只回源一次：并发请求合并到同一个 Promise */
+const imageInflight = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
+
+function loadImage(
+  settings: Parameters<typeof fetchAssetImage>[0],
+  key: string,
+  assetId: string,
+  size: "preview" | "thumbnail"
+): Promise<{ buffer: Buffer; contentType: string }> {
+  let p = imageInflight.get(key);
+  if (!p) {
+    p = (async () => {
+      const disk = await diskCacheGet(key);
+      if (disk) return disk;
+      const img = await withImmichSlot(() => fetchAssetImage(settings, assetId, size));
+      void diskCacheSet(key, img);
+      return img;
+    })();
+    imageInflight.set(key, p);
+    p.then(
+      () => imageInflight.delete(key),
+      () => imageInflight.delete(key)
+    );
+  }
+  return p;
 }
 
 /** 从 webhook body 中宽容地提取 asset id */
@@ -166,7 +262,7 @@ export default async function syncRoutes(app: FastifyInstance): Promise<void> {
       try {
         const buffer = fs.readFileSync(file);
         if (download) reply.header("Content-Disposition", attach(`${baseName}-cartoon.jpg`));
-        return reply.header("Cache-Control", "no-cache").type("image/jpeg").send(buffer);
+        return reply.header("Cache-Control", "private, max-age=31536000, immutable").type("image/jpeg").send(buffer);
       } catch {
         if (variant === "cartoon") return reply.code(404).send({ error: "漫画图文件丢失" });
         // 默认模式：文件丢失则回退原图
@@ -189,12 +285,17 @@ export default async function syncRoutes(app: FastifyInstance): Promise<void> {
 
     const size = req.query.size === "thumbnail" ? "thumbnail" : "preview";
     const cacheKey = `${photo.immichId}:${size}`;
+    // 前端 URL 带内容版本号 v（漫画图随 cartoonedAt 变），可安全长缓存；
+    // ETag 作为 revalidate 兜底（无 v 的旧链接仍正确）
+    const etag = `"${photo.immichId}-${size}${photo.cartoonImage ? "-c" : ""}"`;
+    reply.header("ETag", etag).header("Cache-Control", "private, max-age=31536000, immutable");
+    if (req.headers["if-none-match"] === etag) return reply.code(304).send();
     const cached = cacheGet(cacheKey);
     if (cached) {
       return reply.type(cached.contentType).send(cached.buffer);
     }
     try {
-      const img = await fetchAssetImage(getSettings(), photo.immichId, size);
+      const img = await loadImage(getSettings(), cacheKey, photo.immichId, size);
       cacheSet(cacheKey, img);
       return reply.type(img.contentType).send(img.buffer);
     } catch (e) {

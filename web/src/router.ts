@@ -3,6 +3,7 @@ import PhotosView from "./views/PhotosView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import FrameView from "./views/FrameView.vue";
 import QueueView from "./views/QueueView.vue";
+import MemoriesView from "./views/MemoriesView.vue";
 import LoginView from "./views/LoginView.vue";
 import { fetchAuthMe } from "./api";
 
@@ -11,6 +12,7 @@ export const router = createRouter({
   routes: [
     { path: "/", name: "photos", component: PhotosView },
     { path: "/queue", name: "queue", component: QueueView },
+    { path: "/memories", name: "memories", component: MemoriesView },
     { path: "/settings", name: "settings", component: SettingsView },
     { path: "/frame", name: "frame", component: FrameView },
     { path: "/login", name: "login", component: LoginView },

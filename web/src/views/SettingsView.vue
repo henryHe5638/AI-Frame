@@ -148,6 +148,7 @@ async function onSave(): Promise<void> {
       publicBaseUrl: s.publicBaseUrl ?? "",
       framePreferAspect: s.framePreferAspect,
       frameIntervalSec: Number(s.frameIntervalSec) || 10,
+      memorySlideSec: Number(s.memorySlideSec) || 4,
       amapKey: s.amapKey ?? "",
       amapSecurityCode: s.amapSecurityCode ?? "",
       localDedupEnabled: s.localDedupEnabled,
@@ -301,6 +302,10 @@ async function onLogout(): Promise<void> {
               <option value="cover">填充（铺满，裁切边缘）</option>
               <option value="stretch">拉伸（铺满，可能变形）</option>
             </select>
+          </label>
+          <label>
+            <span>那年今日幻灯片间隔（秒）</span>
+            <input v-model.number="settings.memorySlideSec" type="number" min="2" max="3600" />
           </label>
         </div>
         <div class="row two">

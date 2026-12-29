@@ -5,6 +5,7 @@ const KEYS = {
   clock: "aaf_hud_clock_layout",
   calendar: "aaf_hud_calendar_layout",
   controls: "aaf_hud_controls_layout",
+  caption: "aaf_hud_caption_layout",
 } as const;
 
 export type HudKind = keyof typeof KEYS;
@@ -45,4 +46,5 @@ export function resetHudLayouts(): void {
   saveHudLayout("clock", null);
   saveHudLayout("calendar", null);
   saveHudLayout("controls", null);
+  saveHudLayout("caption", null);
 }

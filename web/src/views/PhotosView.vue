@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import ArtFrame from "../components/ArtFrame.vue";
+import MemoriesOnThisDay from "../components/MemoriesOnThisDay.vue";
 import {
   cartoonizePhoto,
   fetchPhoto,
@@ -187,7 +188,8 @@ const index = ref<PhotoIndexItem[]>([]);
 /** 详情缓存：索引位置 → Photo，随窗口滚动加载 / 卸载 */
 const detailMap = reactive(new Map<number, Photo>());
 const loadedPages = new Set<number>();
-const pendingPages = new Set<number>();
+/** 进行中请求的取消器：页码 → AbortController，页面滑出保留窗口时中止排队中的请求 */
+const pendingPages = new Map<number, AbortController>();
 const loadingIndex = ref(false);
 const error = ref("");
 const loaded = ref(false);
@@ -228,8 +230,9 @@ async function loadIndex(): Promise<void> {
     const res = await fetchPhotoIndex(listParams());
     index.value = res.items;
     detailMap.clear();
+    mountedRawThumbs.clear();
     loadedPages.clear();
-    pendingPages.clear();
+    abortPendingPages();
     window.scrollTo({ top: 0 });
     updateScrollState();
   } catch (e) {
@@ -238,6 +241,12 @@ async function loadIndex(): Promise<void> {
     loadingIndex.value = false;
     loaded.value = true;
   }
+}
+
+/** 中止所有在途分页请求（索引重载 / 列表结构变化前调用） */
+function abortPendingPages(): void {
+  for (const ac of pendingPages.values()) ac.abort();
+  pendingPages.clear();
 }
 
 /** 按需加载 [lo, hi] 索引范围内的详情页，并卸载远离窗口的页 */
@@ -251,8 +260,9 @@ function ensureRange(lo: number, hi: number): void {
   const p1 = Math.floor(hi / PAGE);
   for (let p = p0; p <= p1; p++) {
     if (loadedPages.has(p) || pendingPages.has(p)) continue;
-    pendingPages.add(p);
-    fetchPhotos({ ...listParams(), page: p + 1, pageSize: PAGE })
+    const ac = new AbortController();
+    pendingPages.set(p, ac);
+    fetchPhotos({ ...listParams(), page: p + 1, pageSize: PAGE, signal: ac.signal })
       .then((res) => {
         loadedPages.add(p);
         res.items.forEach((photo, j) => {
@@ -264,15 +274,22 @@ function ensureRange(lo: number, hi: number): void {
         });
       })
       .catch(() => {
-        /* 失败不记 loaded，下次滚动自动重试 */
+        /* 失败/被中止都不记 loaded，下次滚动自动重试 */
       })
       .finally(() => pendingPages.delete(p));
   }
-  // 卸载：窗口上下各保留 3 页，之外的全部释放（滚动回去会重新拉取）
+  // 卸载：窗口上下各保留 3 页，之外的全部释放（滚动回去会重新拉取）；
+  // 还在排队 / 传输中的请求一并中止，避免快速拖动时旧请求堵在连接池里拖慢新位置
   for (const p of [...loadedPages]) {
     if (p < p0 - 3 || p > p1 + 3) {
       loadedPages.delete(p);
       for (let i = p * PAGE; i < (p + 1) * PAGE; i++) detailMap.delete(i);
+    }
+  }
+  for (const [p, ac] of [...pendingPages]) {
+    if (p < p0 - 3 || p > p1 + 3) {
+      ac.abort();
+      pendingPages.delete(p);
     }
   }
 }
@@ -473,8 +490,8 @@ const wallLayout = computed<WallLayout>(() => {
   return { boxes, headers, totalH: Math.max(0, y - GAP), months };
 });
 
-/** 可视窗口（相对墙的坐标）上下各多渲染一屏 */
-const overscan = computed(() => viewportH.value);
+/** 可视窗口上下少量预渲染，避免进入屏幕时闪现空白 */
+const overscan = computed(() => Math.min(400, viewportH.value * 0.35));
 
 /** 首个底边超过 target 的盒子下标（二分） */
 function firstBottomAfter(boxes: CellBox[], target: number): number {
@@ -510,15 +527,42 @@ const visibleHeaders = computed(() => {
   return wallLayout.value.headers.filter((h) => h.y + HEADER_H > relTop && h.y < relBot);
 });
 
-/** 可见盒子对应的详情加载窗口（索引位置） */
-watch([visibleRange], () => {
+/** 滚动和拖动期间不发起新请求，停下后只结算最终位置。 */
+let ensureTimer: number | undefined;
+const scrubIdle = ref(true);
+const imgsPaused = ref(false);
+/** 已允许挂载的原始缩略图；滚动时保留这些节点，只阻止新位置发起请求 */
+const mountedRawThumbs = reactive(new Set<number>());
+let lastScrollY = window.scrollY;
+
+function scheduleVisibleLoad(): void {
+  if (ensureTimer) window.clearTimeout(ensureTimer);
+  ensureTimer = window.setTimeout(() => {
+    ensureTimer = undefined;
+    loadVisibleRange();
+  }, 140);
+}
+
+function loadVisibleRange(): void {
+  scrubIdle.value = true;
+  imgsPaused.value = false;
   const boxes = wallLayout.value.boxes;
   const { start, end } = visibleRange.value;
   if (end <= start || boxes.length === 0) return;
-  const firstIdx = boxes[start]!.i;
-  const lastIdx = boxes[Math.min(end, boxes.length) - 1]!.i;
-  const margin = Math.max(50, (end - start) * 2);
-  ensureRange(firstIdx - margin, lastIdx + margin);
+  for (let k = start; k < end; k++) {
+    const item = index.value[boxes[k]!.i];
+    if (item) mountedRawThumbs.add(item.id);
+  }
+  ensureRange(boxes[start]!.i, boxes[Math.min(end, boxes.length) - 1]!.i);
+}
+
+watch([visibleRange], () => {
+  if (scrubbing.value || imgsPaused.value) {
+    if (scrubbing.value) scrubIdle.value = false;
+    scheduleVisibleLoad();
+    return;
+  }
+  loadVisibleRange();
 });
 
 /* ---------------- 滚动 ---------------- */
@@ -527,7 +571,13 @@ const showBackTop = ref(false);
 let scrollRaf = 0;
 
 function updateScrollState(): void {
-  scrollY.value = window.scrollY;
+  const y = window.scrollY;
+  if (y !== lastScrollY) {
+    imgsPaused.value = true;
+    scheduleVisibleLoad();
+  }
+  lastScrollY = y;
+  scrollY.value = y;
   viewportH.value = window.innerHeight;
   showBackTop.value = window.scrollY > 600;
   const el = wallEl.value;
@@ -675,6 +725,12 @@ function onScrubLeave(): void {
 function onScrubUp(): void {
   if (!scrubbing.value) return;
   scrubbing.value = false;
+  // 拖动结束：立刻结算防抖中的详情加载
+  if (ensureTimer) {
+    window.clearTimeout(ensureTimer);
+    ensureTimer = undefined;
+    loadVisibleRange();
+  }
   if (scrubHideTimer) window.clearTimeout(scrubHideTimer);
   scrubHideTimer = window.setTimeout(() => (scrubBubble.value = null), 900);
 }
@@ -1026,7 +1082,7 @@ function removeFromIndex(id: number): void {
   index.value = index.value.filter((x) => x.id !== id);
   detailMap.clear();
   loadedPages.clear();
-  pendingPages.clear();
+  abortPendingPages();
   const { start, end } = visibleRange.value;
   const boxes = wallLayout.value.boxes;
   if (end > start && boxes.length > 0) {
@@ -1136,8 +1192,21 @@ function onKeydown(e: KeyboardEvent): void {
 /** 点击画面循环切换：装裱图 → 原图 → 漫画原图（仅已漫画化）→ 装裱图；按钮直接切换 */
 const peekVariant = ref<"original" | "cartoon" | null>(null);
 
+/** 图片内容版本号：漫画图随 cartoonedAt 变，原图随 updatedAt 变（与服务端 URL 一致） */
+function contentVersion(p: Photo, variant: "original" | "cartoon"): string | null {
+  return variant === "cartoon" ? p.cartoonedAt ?? null : p.updatedAt ?? null;
+}
+
+/** 占位格直铺的缩略图 URL（索引里的 id + 版本号，与详情 URL 一致可互相命中缓存） */
+function rawThumbUrl(item: PhotoIndexItem): string {
+  const v = item.v ? `&v=${encodeURIComponent(item.v)}` : "";
+  return `/api/assets/${item.id}/image?size=thumbnail${v}`;
+}
+
 const peekUrl = computed(() =>
-  detail.value && peekVariant.value ? assetImageUrl(detail.value.id, peekVariant.value) : null
+  detail.value && peekVariant.value
+    ? assetImageUrl(detail.value.id, peekVariant.value, false, contentVersion(detail.value, peekVariant.value))
+    : null
 );
 
 /** 点击 / 轻点画面循环切换：装裱图 → 原图 → 漫画原图（仅已漫画化）→ 装裱图 */
@@ -1156,7 +1225,9 @@ function togglePeek(v: "original" | "cartoon"): void {
 
 /** 详情页下载直链（服务端按附件下发） */
 function downloadUrl(variant: "original" | "cartoon"): string {
-  return detail.value ? assetImageUrl(detail.value.id, variant, true) : "";
+  return detail.value
+    ? assetImageUrl(detail.value.id, variant, true, contentVersion(detail.value, variant))
+    : "";
 }
 
 /** 把服务端返回的照片合并回缓存与详情，并在不再匹配筛选时移除 */
@@ -1336,6 +1407,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", updateScrollState);
   viewerEl.value?.removeEventListener("wheel", onViewerWheel);
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
+  if (ensureTimer) window.clearTimeout(ensureTimer);
   resizeObserver?.disconnect();
 });
 </script>
@@ -1372,6 +1444,8 @@ onBeforeUnmount(() => {
         <router-link class="queue-link" to="/queue">管理队列 →</router-link>
       </div>
     </section>
+
+    <MemoriesOnThisDay />
 
     <button class="filter-toggle card" @click="filtersOpen = !filtersOpen">
       {{ filtersOpen ? "收起筛选 ▴" : "筛选 / 视图 ▾" }}
@@ -1524,7 +1598,19 @@ onBeforeUnmount(() => {
             width: `${b.w}px`,
             height: `${b.h}px`,
           }"
-        />
+        >
+          <!-- 详情 JSON 未到时先按索引里的 id 直接铺缩略图（URL 只依赖 id），
+               避免等分页请求时整屏黑格；详情到达后换成完整装裱渲染（同 URL 命中缓存） -->
+          <img
+            v-if="index[b.i] && ((scrubIdle && !imgsPaused) || mountedRawThumbs.has(index[b.i]!.id))"
+            class="cell-raw"
+            :src="rawThumbUrl(index[b.i]!)"
+            loading="lazy"
+            decoding="async"
+            alt=""
+            draggable="false"
+          />
+        </div>
       </template>
     </section>
 
@@ -1979,6 +2065,13 @@ onBeforeUnmount(() => {
   background: var(--bg-softer);
   border: none;
   animation: pulse 1.6s ease-in-out infinite;
+}
+/* 详情未到先铺的原图缩略图：与装裱后同为 cover 填充，替换时无跳动 */
+.cell-raw {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 @keyframes pulse {
   0%,

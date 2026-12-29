@@ -197,6 +197,14 @@ CREATE TABLE IF NOT EXISTS audit_feedback (
 CREATE INDEX IF NOT EXISTS idx_audit_feedback_createdAt ON audit_feedback(createdAt);
 `);
 
+// 那年今日已展示记录：选过的照片来年不再重复入选（全部展示完一轮后自动重置）
+db.exec(`
+CREATE TABLE IF NOT EXISTS memory_shown (
+  photoId INTEGER PRIMARY KEY,
+  shownAt TEXT NOT NULL DEFAULT (datetime('now'))
+);
+`);
+
 // 数据修复：旧版本误用 Immich /preview 接口导致的 404 失败记录，重置为待审核并清理错误
 db.prepare(
   `UPDATE photos SET auditStatus='pending', updatedLocalAt=datetime('now')

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { db } from "../db.js";
+import { db, getSyncState, setSyncState } from "../db.js";
 import { getSettings } from "../config.js";
 import { reprocessPhotos, reauditPhotos, recomposePhotos, queueStatuses, composeQueue, setComposeRedoHint, enqueueCartoonOne } from "../queue.js";
 import { scheduleMemoryUpdate } from "../memory.js";
@@ -47,6 +47,10 @@ export function serializePhoto(row: PhotoRow): Record<string, unknown> {
       instruction = null;
     }
   }
+  // 内容版本号：漫画图随 cartoonedAt 变，原图随 Immich updatedAt 变；
+  // 前端对图片 URL 做 immutable 长缓存，内容变化靠换 URL 生效
+  const v = encodeURIComponent((row.cartoonImage ? row.cartoonedAt : row.updatedAt) ?? "");
+  const vq = v ? `&v=${v}` : "";
   return {
     id: row.id,
     immichId: row.immichId,
@@ -76,8 +80,8 @@ export function serializePhoto(row: PhotoRow): Record<string, unknown> {
     cartoonStatus: row.cartoonStatus ?? null,
     /** 漫画化完成时间 */
     cartoonedAt: row.cartoonedAt ?? null,
-    imageUrl: `/api/assets/${row.id}/image?size=preview`,
-    thumbnailUrl: `/api/assets/${row.id}/image?size=thumbnail`,
+    imageUrl: `/api/assets/${row.id}/image?size=preview${vq}`,
+    thumbnailUrl: `/api/assets/${row.id}/image?size=thumbnail${vq}`,
   };
 }
 
@@ -195,7 +199,8 @@ export default async function photoRoutes(app: FastifyInstance): Promise<void> {
         `SELECT id, takenAt, width, height,
                 json_extract(instruction, '$.crop.width') AS cw,
                 json_extract(instruction, '$.crop.height') AS ch,
-                json_extract(instruction, '$.rotate') AS rot
+                json_extract(instruction, '$.rotate') AS rot,
+                CASE WHEN cartoonImage IS NOT NULL THEN cartoonedAt ELSE updatedAt END AS v
          FROM photos ${where} ORDER BY ${col} IS NULL, ${col} ${dir}, id ${dir}`
       )
       .all(...params) as Array<{
@@ -206,6 +211,7 @@ export default async function photoRoutes(app: FastifyInstance): Promise<void> {
       cw: number | null;
       ch: number | null;
       rot: number | null;
+      v: string | null;
     }>;
     return reply.send({
       total: rows.length,
@@ -214,8 +220,125 @@ export default async function photoRoutes(app: FastifyInstance): Promise<void> {
         let w = r.width != null && r.cw != null ? r.width * r.cw : r.width;
         let h = r.height != null && r.ch != null ? r.height * r.ch : r.height;
         if ((r.rot === 90 || r.rot === 270) && w != null && h != null) [w, h] = [h, w];
-        return { id: r.id, t: r.takenAt, w, h };
+        return { id: r.id, t: r.takenAt, w, h, v: r.v };
       }),
+    });
+  });
+
+  /**
+   * 那年今日（单张）：往年今天已通过的照片里选总分最高的一张，同分随机。
+   * 选中结果当天固定（存入 sync_state），并登记 memory_shown，来年不再重复入选；
+   * 候选全部展示完一轮后自动重置重新轮回。
+   */
+  app.get("/api/memories/today", async (_req, reply) => {
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const mmdd = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const thisYear = now.getFullYear();
+    const dateKey = `${thisYear}-${mmdd}`;
+
+    const photoOf = (id: number): PhotoRow | undefined =>
+      db.prepare("SELECT * FROM photos WHERE id = ?").get(id) as PhotoRow | undefined;
+
+    // 当天已有选定记录：直接复用，保证一天内多次打开都是同一张
+    const saved = getSyncState(`memoryPick:${dateKey}`);
+    if (saved) {
+      const row = photoOf(Number(saved));
+      if (row && row.auditStatus === "passed" && row.takenAt) {
+        return reply.send({
+          date: mmdd,
+          item: { year: row.takenAt.slice(0, 4), photo: serializePhoto(row) },
+        });
+      }
+    }
+
+    // takenAt 是本地墙钟时间 "YYYY-MM-DDTHH:MM:SS"，substr 直接按月日/年份匹配
+    const candidates = db
+      .prepare(
+        `SELECT * FROM photos
+         WHERE auditStatus = 'passed' AND totalScore IS NOT NULL
+           AND takenAt IS NOT NULL AND substr(takenAt, 6, 5) = ?
+           AND substr(takenAt, 1, 4) < ?`
+      )
+      .all(mmdd, String(thisYear)) as PhotoRow[];
+    if (candidates.length === 0) return reply.send({ date: mmdd, item: null });
+
+    // 排除已展示过的；全部展示过则清记录重新开始一轮
+    let pool = candidates.filter(
+      (c) => !db.prepare("SELECT 1 FROM memory_shown WHERE photoId = ?").get(c.id)
+    );
+    if (pool.length === 0) {
+      db.prepare(
+        `DELETE FROM memory_shown WHERE photoId IN (${candidates.map(() => "?").join(",")})`
+      ).run(...candidates.map((c) => c.id));
+      pool = candidates;
+    }
+    const maxScore = Math.max(...pool.map((c) => c.totalScore ?? 0));
+    const ties = pool.filter((c) => (c.totalScore ?? 0) === maxScore);
+    const picked = ties[Math.floor(Math.random() * ties.length)]!;
+
+    db.prepare("INSERT OR IGNORE INTO memory_shown (photoId) VALUES (?)").run(picked.id);
+    setSyncState(`memoryPick:${dateKey}`, String(picked.id));
+    return reply.send({
+      date: mmdd,
+      item: { year: picked.takenAt!.slice(0, 4), photo: serializePhoto(picked) },
+    });
+  });
+
+  /**
+   * 那年今日（照片墙卡片）：往年今天所有已通过的照片，按年分组。
+   * ids 按拍摄时间升序（幻灯片顺序播放），coverId 取当年得分最高的做封面。
+   */
+  app.get("/api/memories/today/years", async (_req, reply) => {
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const mmdd = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const rows = db
+      .prepare(
+        `SELECT * FROM photos
+         WHERE auditStatus = 'passed'
+           AND takenAt IS NOT NULL AND substr(takenAt, 6, 5) = ?
+           AND substr(takenAt, 1, 4) < ?
+         ORDER BY takenAt ASC, id ASC`
+      )
+      .all(mmdd, String(now.getFullYear())) as PhotoRow[];
+    const years = new Map<
+      string,
+      {
+        count: number;
+        coverId: number;
+        coverScore: number;
+        ids: number[];
+        photos: Record<string, unknown>[];
+      }
+    >();
+    for (const r of rows) {
+      const y = r.takenAt!.slice(0, 4);
+      let g = years.get(y);
+      if (!g) {
+        g = { count: 0, coverId: r.id, coverScore: -1, ids: [], photos: [] };
+        years.set(y, g);
+      }
+      g.count++;
+      g.ids.push(r.id);
+      g.photos.push(serializePhoto(r));
+      const s = r.totalScore ?? -1;
+      if (s > g.coverScore) {
+        g.coverScore = s;
+        g.coverId = r.id;
+      }
+    }
+    return reply.send({
+      date: mmdd,
+      years: [...years.entries()]
+        .map(([year, g]) => ({
+          year,
+          count: g.count,
+          coverId: g.coverId,
+          ids: g.ids,
+          photos: g.photos,
+        }))
+        .sort((a, b) => (a.year < b.year ? 1 : -1)),
     });
   });
 

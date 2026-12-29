@@ -63,6 +63,7 @@ const patchSchema = z
       .optional(),
     framePreferAspect: z.boolean().optional(),
     frameIntervalSec: z.number().int().min(2).max(3600).optional(),
+    memorySlideSec: z.number().int().min(2).max(3600).optional(),
     amapKey: z.string().optional(),
     amapSecurityCode: z.string().optional(),
     dedupEnabled: z.boolean().optional(),
