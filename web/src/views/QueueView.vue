@@ -225,7 +225,27 @@ onBeforeUnmount(() => window.clearInterval(timer));
         class="card queue-card"
       >
         <header class="card-head">
-          <h3>{{ item.meta.title }}</h3>
+          <div class="card-title">
+            <span class="q-icon" aria-hidden="true">
+              <svg v-if="item.name === 'audit'" viewBox="0 0 24 24">
+                <path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z" />
+              </svg>
+              <svg v-else-if="item.name === 'compose'" viewBox="0 0 24 24">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+                <circle cx="8.6" cy="9.4" r="1.5" />
+                <path d="M4 16.8l4.6-4.2 3.4 3 3-2.6 5 4" />
+              </svg>
+              <svg v-else-if="item.name === 'dhash'" viewBox="0 0 24 24">
+                <path d="M12 3.5l8.5 4.5-8.5 4.5L3.5 8z" />
+                <path d="M3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24">
+                <path d="M5 19l3.2-8.2 7-7 1.8 1.8-7 7z" />
+                <path d="M14.5 4.8l4.7 4.7" />
+              </svg>
+            </span>
+            <h3>{{ item.meta.title }}</h3>
+          </div>
           <span class="status" :class="{ paused: item.q.paused }">
             <i />
             {{ item.q.paused ? "已暂停" : "运行中" }}
@@ -321,13 +341,13 @@ onBeforeUnmount(() => window.clearInterval(timer));
 
 <style scoped>
 .queue-view {
-  padding: 16px 24px 40px;
-  max-width: 1100px;
+  padding: 24px 28px 56px;
+  max-width: 1180px;
   width: 100%;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 .head {
   display: flex;
@@ -336,7 +356,9 @@ onBeforeUnmount(() => window.clearInterval(timer));
   gap: 16px;
 }
 .head h2 {
-  margin: 4px 0 6px;
+  margin: 2px 0 6px;
+  font-size: 22px;
+  letter-spacing: 0.02em;
 }
 .hint {
   margin: 0;
@@ -347,13 +369,20 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .hint.small {
   font-size: 12px;
   margin-top: 12px;
+  line-height: 1.7;
 }
 .msg {
   font-size: 13px;
   color: var(--danger);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(224, 108, 108, 0.1);
+  border: 1px solid rgba(224, 108, 108, 0.3);
 }
 .msg.ok {
   color: var(--ok);
+  background: rgba(108, 201, 143, 0.1);
+  border-color: rgba(108, 201, 143, 0.3);
 }
 .state {
   padding: 60px;
@@ -363,22 +392,54 @@ onBeforeUnmount(() => window.clearInterval(timer));
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-  gap: 16px;
+  gap: 18px;
 }
 .queue-card {
-  padding: 18px 20px 20px;
+  padding: 20px 22px 22px;
   display: flex;
   flex-direction: column;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.queue-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow);
 }
 .card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.q-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.q-icon svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .card-head h3 {
   margin: 0;
-  color: var(--accent);
+  color: var(--text);
   font-size: 16px;
+  letter-spacing: 0.02em;
 }
 .status {
   display: inline-flex;
@@ -386,7 +447,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
   gap: 7px;
   font-size: 12px;
   color: var(--ok);
-  padding: 3px 10px;
+  padding: 4px 11px;
   border-radius: 999px;
   border: 1px solid rgba(108, 201, 143, 0.35);
   background: rgba(108, 201, 143, 0.08);
@@ -396,7 +457,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-  box-shadow: 0 0 6px currentColor;
+  box-shadow: 0 0 8px currentColor;
 }
 .status.paused {
   color: var(--accent);
@@ -407,21 +468,26 @@ onBeforeUnmount(() => window.clearInterval(timer));
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 8px;
-  margin: 18px 0 10px;
+  margin: 18px 0 12px;
 }
 .count {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 12px 13px 10px;
+  border-radius: 11px;
   background: var(--bg);
   border: 1px solid var(--border);
+  transition: border-color 0.15s;
+}
+.count:hover {
+  border-color: var(--border-strong);
 }
 .count b {
-  font-size: 22px;
+  font-size: 23px;
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
+  letter-spacing: 0.01em;
 }
 .count span {
   font-size: 12px;
@@ -429,15 +495,17 @@ onBeforeUnmount(() => window.clearInterval(timer));
 }
 .meta {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 6px 18px;
   color: var(--text-dim);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 16px;
 }
 .mem-list {
   display: flex;
@@ -450,10 +518,14 @@ onBeforeUnmount(() => window.clearInterval(timer));
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
   background: var(--bg);
   border: 1px solid var(--border);
+  transition: border-color 0.15s;
+}
+.mem-row:hover {
+  border-color: var(--border-strong);
 }
 .mem-info {
   display: flex;

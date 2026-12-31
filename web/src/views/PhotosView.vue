@@ -597,6 +597,20 @@ function onScroll(): void {
   });
 }
 
+/* ---------------- 左侧悬浮日期（悬停/拖动右侧时间轴时显示具体日期） ---------------- */
+
+const dateBadge = ref("");
+const dateBadgeVisible = ref(false);
+const dateBadgeTop = ref(0);
+
+function dateLabelOfIndex(i: number): string | null {
+  const item = index.value[i];
+  if (!item) return null;
+  if (!item.t) return "未知日期";
+  const d = new Date(item.t);
+  return Number.isNaN(d.getTime()) ? "未知日期" : dayLabel(d);
+}
+
 function backToTop(): void {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -615,6 +629,18 @@ const months = computed(() => wallLayout.value.months);
 const showTimeline = computed(
   () => sortBy.value === "taken" && months.value.length >= 2 && wallLayout.value.totalH > 0
 );
+
+/** 自定义滚动条滑块：按当前滚动位置在照片墙中的比例定位 */
+const scrubThumb = computed(() => {
+  const totalH = Math.max(1, wallLayout.value.totalH);
+  const height = Math.min(100, Math.max(5, (viewportH.value / totalH) * 100));
+  const scrollable = Math.max(1, totalH - viewportH.value);
+  const frac = Math.min(1, Math.max(0, (scrollY.value - wallTop.value) / scrollable));
+  return {
+    height: `${height}%`,
+    top: `${frac * (100 - height)}%`,
+  };
+});
 
 /** 当前滚动位置所在的月份 */
 const activeMonth = computed<MonthBucket | null>(() => {
@@ -667,11 +693,48 @@ function showBubble(label: string, clientY: number | null): void {
   } else {
     return;
   }
+  top = Math.min(window.innerHeight - 32, Math.max((el?.getBoundingClientRect().top ?? 64) + 24, top));
   scrubBubble.value = { label, top };
   if (scrubHideTimer) window.clearTimeout(scrubHideTimer);
   if (!scrubbing.value) {
     scrubHideTimer = window.setTimeout(() => (scrubBubble.value = null), 900);
   }
+}
+
+/** 时间轴比例位置 → 对应照片的具体日期（按整面墙的内容高度换算） */
+function dateLabelAtFraction(frac: number): string | null {
+  const boxes = wallLayout.value.boxes;
+  if (boxes.length === 0) return null;
+  const y = Math.min(1, Math.max(0, frac)) * wallLayout.value.totalH;
+  let lo = 0;
+  let hi = boxes.length;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    const b = boxes[m]!;
+    if (b.y + b.h <= y) lo = m + 1;
+    else hi = m;
+  }
+  const box = boxes[Math.min(lo, boxes.length - 1)];
+  return box ? dateLabelOfIndex(box.i) : null;
+}
+
+function showScrubDate(clientY: number): void {
+  const el = scrubberEl.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+  const label = dateLabelAtFraction(frac);
+  if (!label) return;
+  dateBadge.value = label;
+  dateBadgeTop.value = Math.min(
+    window.innerHeight - 48,
+    Math.max(rect.top + 24, clientY)
+  );
+  dateBadgeVisible.value = true;
+}
+
+function hideScrubDate(): void {
+  dateBadgeVisible.value = false;
 }
 
 function scrubTo(clientY: number): void {
@@ -685,6 +748,7 @@ function scrubTo(clientY: number): void {
   updateScrollState();
   const m = activeMonth.value;
   if (m) showBubble(m.label, clientY);
+  showScrubDate(clientY);
 }
 
 function onScrubDown(e: PointerEvent): void {
@@ -697,6 +761,7 @@ function onScrubDown(e: PointerEvent): void {
 }
 
 function onScrubMove(e: PointerEvent): void {
+  showScrubDate(e.clientY);
   if (scrubbing.value) {
     scrubTo(e.clientY);
     return;
@@ -720,9 +785,10 @@ function onScrubMove(e: PointerEvent): void {
 
 function onScrubLeave(): void {
   hoverTick.value = null;
+  hideScrubDate();
 }
 
-function onScrubUp(): void {
+function onScrubUp(e: PointerEvent): void {
   if (!scrubbing.value) return;
   scrubbing.value = false;
   // 拖动结束：立刻结算防抖中的详情加载
@@ -733,6 +799,14 @@ function onScrubUp(): void {
   }
   if (scrubHideTimer) window.clearTimeout(scrubHideTimer);
   scrubHideTimer = window.setTimeout(() => (scrubBubble.value = null), 900);
+  // 触屏松手或鼠标已在时间轴外时隐藏日期
+  const el = scrubberEl.value;
+  if (e.pointerType === "touch" || !el) {
+    hideScrubDate();
+    return;
+  }
+  const rect = el.getBoundingClientRect();
+  if (e.clientY < rect.top || e.clientY > rect.bottom) hideScrubDate();
 }
 
 /* ---------------- 详情弹窗 ---------------- */
@@ -1301,6 +1375,12 @@ function cartoonLabel(p: Photo): string | null {
   return null;
 }
 
+const todayLabel = (() => {
+  const d = new Date();
+  const week = ["日", "一", "二", "三", "四", "五", "六"];
+  return `${d.getMonth() + 1}月${d.getDate()}日 星期${week[d.getDay()]}`;
+})();
+
 function statusLabel(p: Photo): string {
   const map: Record<string, string> = {
     pending: "待处理",
@@ -1414,33 +1494,126 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="photos-view">
-    <section class="stats-bar card">
-      <div v-if="stats" class="stats">
-        <span>总数 <b>{{ stats.total }}</b></span>
-        <span>通过 <b class="ok">{{ stats.passed }}</b></span>
-        <span>淘汰 <b class="bad">{{ stats.rejected }}</b></span>
-        <span>重复 <b class="dup">{{ stats.duplicate ?? 0 }}</b></span>
-        <span v-if="stats.dhashDone != null && stats.dhashDone < stats.total"
-          >相似分析 <b>{{ stats.dhashDone }}/{{ stats.total }}</b></span
-        >
-        <span>待处理 <b>{{ stats.pending }}</b></span>
-        <span>已构图 <b>{{ stats.composed }}</b></span>
+    <section class="hero">
+      <div class="hero-main">
+        <p class="hero-date">{{ todayLabel }}</p>
       </div>
-      <div v-if="queue" class="queues">
-        <span>
-          审核队列
-          <b v-if="queue.audit.paused" class="paused-tag">已暂停 · {{ queue.audit.pending }} 待</b>
-          <b v-else>{{ queue.audit.pending }} 待 / {{ queue.audit.running }} 运行</b>
-          <i>并发 {{ queue.audit.concurrency }}</i></span
+      <div class="hero-actions">
+        <button class="hero-btn primary" :disabled="syncing" @click="onSync">
+          {{ syncing ? "同步中…" : "同步 Immich" }}
+        </button>
+      </div>
+    </section>
+
+    <section v-if="stats || queue" class="overview">
+      <div v-if="stats" class="stat-grid">
+        <div class="stat-card card">
+          <span class="stat-icon accent" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+              <circle cx="8.6" cy="9.4" r="1.5" />
+              <path d="M4 16.8l4.6-4.2 3.4 3 3-2.6 5 4" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>照片总数</span>
+            <b>{{ stats.total }}</b>
+          </div>
+        </div>
+        <div class="stat-card card">
+          <span class="stat-icon ok" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="8.5" />
+              <path d="M8.3 12.4l2.6 2.6 4.8-5.2" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>已通过</span>
+            <b class="ok">{{ stats.passed }}</b>
+          </div>
+        </div>
+        <div class="stat-card card">
+          <span class="stat-icon danger" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="8.5" />
+              <path d="M9 9l6 6M15 9l-6 6" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>已淘汰</span>
+            <b class="bad">{{ stats.rejected }}</b>
+          </div>
+        </div>
+        <div class="stat-card card">
+          <span class="stat-icon info" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="8.5" />
+              <path d="M12 7.5V12l3 2" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>待处理</span>
+            <b>{{ stats.pending }}</b>
+          </div>
+        </div>
+        <div class="stat-card card">
+          <span class="stat-icon muted" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <rect x="8" y="8" width="11" height="11" rx="2" />
+              <path d="M5 15.5V6.5A1.5 1.5 0 0 1 6.5 5h9" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>重复</span>
+            <b class="dup">{{ stats.duplicate ?? 0 }}</b>
+          </div>
+        </div>
+        <div class="stat-card card">
+          <span class="stat-icon accent" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <path d="M4 17.5L9 12l3.5 3L20 6.5" />
+              <path d="M15 6.5h5v5" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>已构图</span>
+            <b>{{ stats.composed }}</b>
+          </div>
+        </div>
+        <div
+          v-if="stats.dhashDone != null && stats.dhashDone < stats.total"
+          class="stat-card card"
         >
-        <span>
-          构图队列
-          <b v-if="queue.compose.paused" class="paused-tag"
-            >已暂停 · {{ queue.compose.pending }} 待</b
-          >
-          <b v-else>{{ queue.compose.pending }} 待 / {{ queue.compose.running }} 运行</b>
-          <i>并发 {{ queue.compose.concurrency }}</i></span
-        >
+          <span class="stat-icon info" aria-hidden="true">
+            <svg viewBox="0 0 24 24">
+              <path d="M12 3.5l8.5 4.5-8.5 4.5L3.5 8z" />
+              <path d="M3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5" />
+            </svg>
+          </span>
+          <div class="stat-meta">
+            <span>相似分析</span>
+            <b class="small">{{ stats.dhashDone }}/{{ stats.total }}</b>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="queue" class="queue-row card">
+        <div class="queue-items">
+          <span class="queue-chip">
+            <em>审核队列</em>
+            <b v-if="queue.audit.paused" class="paused-tag">已暂停 · {{ queue.audit.pending }} 待</b>
+            <b v-else>{{ queue.audit.pending }} 待 / {{ queue.audit.running }} 运行</b>
+            <i>并发 {{ queue.audit.concurrency }}</i>
+          </span>
+          <span class="queue-chip">
+            <em>构图队列</em>
+            <b v-if="queue.compose.paused" class="paused-tag"
+              >已暂停 · {{ queue.compose.pending }} 待</b
+            >
+            <b v-else>{{ queue.compose.pending }} 待 / {{ queue.compose.running }} 运行</b>
+            <i>并发 {{ queue.compose.concurrency }}</i>
+          </span>
+        </div>
         <router-link class="queue-link" to="/queue">管理队列 →</router-link>
       </div>
     </section>
@@ -1493,8 +1666,6 @@ onBeforeUnmount(() => {
         </select>
       </label>
       <button class="primary" @click="search">查询</button>
-      <button :disabled="syncing" @click="onSync">同步 Immich</button>
-      <span v-if="syncing" class="hint">同步中…</span>
 
       <div class="view-opts">
         <div class="mode-switch" role="group" aria-label="布局模式">
@@ -1626,6 +1797,9 @@ onBeforeUnmount(() => {
       @pointercancel="onScrubUp"
       @pointerleave="onScrubLeave"
     >
+      <div class="scrub-track" aria-hidden="true">
+        <span class="scrub-thumb" :style="scrubThumb" />
+      </div>
       <div
         v-for="t in tickMonths"
         :key="t.m.key"
@@ -1639,10 +1813,23 @@ onBeforeUnmount(() => {
     </div>
     <Transition name="fade">
       <div
-        v-if="scrubBubble"
+        v-if="scrubBubble && !dateBadgeVisible"
         class="scrub-bubble"
         :style="{ top: `${scrubBubble.top}px` }"
       >{{ scrubBubble.label }}</div>
+    </Transition>
+    <Transition name="fade">
+      <div
+        v-if="dateBadgeVisible && dateBadge && !detail"
+        class="date-badge"
+        :style="{ top: `${dateBadgeTop}px` }"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3.5" y="5" width="17" height="15" rx="3" />
+          <path d="M3.5 9.5h17M8 3.5v3M16 3.5v3" />
+        </svg>
+        <span>{{ dateBadge }}</span>
+      </div>
     </Transition>
 
     <Transition name="fade">
@@ -1905,52 +2092,225 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .photos-view {
-  padding: 16px 24px 40px;
+  padding: 24px 28px 56px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
 }
-.stats-bar {
+.hero {
+  position: relative;
+  overflow: hidden;
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px 32px;
-  padding: 12px 16px;
   align-items: center;
-}
-.stats,
-.queues {
-  display: flex;
+  justify-content: space-between;
   gap: 20px;
   flex-wrap: wrap;
+  padding: 26px 28px;
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(120% 160% at 100% 0%, rgba(255, 255, 255, 0.22), transparent 55%),
+    linear-gradient(115deg, #a5851d 0%, #c9a227 48%, #e0bc44 100%);
+  color: #1b1508;
+  box-shadow: 0 14px 34px rgba(201, 162, 39, 0.2);
 }
-.stats b {
+.hero-main {
+  min-width: 0;
+}
+.hero-date {
+  margin: 0;
   font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
 }
-.stats b.ok {
+.hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hero-btn {
+  padding: 9px 18px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #1b1508;
+  background: rgba(255, 255, 255, 0.26);
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  box-shadow: none;
+}
+.hero-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.4);
+  border-color: rgba(0, 0, 0, 0.16);
+}
+.hero-btn.primary {
+  background: #12161f;
+  border-color: #12161f;
+  color: #f4e8c4;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+}
+.hero-btn.primary:hover:not(:disabled) {
+  background: #1b2230;
+  border-color: #1b2230;
+}
+.overview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.stat-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  transition: border-color 0.18s, transform 0.18s;
+}
+.stat-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+.stat-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 11px;
+  background: var(--bg-softer);
+  color: var(--text-dim);
+}
+.stat-icon svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.stat-icon.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.stat-icon.ok {
+  background: rgba(108, 201, 143, 0.12);
   color: var(--ok);
 }
-.stats b.bad {
+.stat-icon.danger {
+  background: rgba(224, 108, 108, 0.12);
   color: var(--danger);
 }
-.stats b.dup {
+.stat-icon.info {
+  background: rgba(98, 168, 232, 0.12);
+  color: var(--info);
+}
+.stat-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.stat-meta span {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stat-meta b {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stat-meta b.small {
+  font-size: 15px;
+  line-height: 1.5;
+}
+.stat-meta b.ok {
+  color: var(--ok);
+}
+.stat-meta b.bad {
+  color: var(--danger);
+}
+.stat-meta b.dup {
   color: var(--text-dim);
 }
-.queues {
-  color: var(--text-dim);
-  font-size: 13px;
-  margin-left: auto;
+.queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
 }
-.queues i {
+.queue-items {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--bg-softer);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.queue-chip em {
   font-style: normal;
-  opacity: 0.7;
-  margin-left: 4px;
+  color: var(--text);
+  font-weight: 500;
 }
-.queues b.paused-tag {
+.queue-chip b {
+  color: var(--text);
+  font-weight: 600;
+}
+.queue-chip i {
+  font-style: normal;
+  opacity: 0.65;
+  margin-left: 2px;
+}
+.queue-chip b.paused-tag {
   color: var(--accent);
 }
 .queue-link {
   color: var(--accent);
   white-space: nowrap;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  font-size: 12.5px;
+}
+.queue-link:hover {
+  background: var(--accent);
+  color: var(--accent-on);
+  border-color: var(--accent);
 }
 .filter-toggle {
   display: none;
@@ -1961,8 +2321,8 @@ onBeforeUnmount(() => {
 .filter-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  padding: 12px 16px;
+  gap: 10px 14px;
+  padding: 14px 18px;
   align-items: center;
 }
 .filter-bar label {
@@ -1970,6 +2330,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   color: var(--text-dim);
+  font-size: 13px;
+}
+.filter-bar select,
+.filter-bar input[type="date"] {
+  padding: 6px 10px;
+  font-size: 13px;
 }
 .view-opts {
   display: flex;
@@ -1981,20 +2347,28 @@ onBeforeUnmount(() => {
 .mode-switch {
   display: flex;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 999px;
   overflow: hidden;
+  background: var(--bg);
+  padding: 2px;
 }
 .mode-switch button {
   border: none;
-  border-radius: 0;
-  padding: 5px 14px;
+  border-radius: 999px;
+  padding: 4px 14px;
   background: transparent;
   color: var(--text-dim);
+  font-size: 13px;
+}
+.mode-switch button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
 }
 .mode-switch button.active {
   background: var(--accent);
   color: var(--accent-on);
   font-weight: 600;
+  box-shadow: 0 2px 8px rgba(201, 162, 39, 0.22);
 }
 .zoom-ctl {
   display: flex;
@@ -2004,11 +2378,15 @@ onBeforeUnmount(() => {
 .zoom-ctl button {
   padding: 2px 10px;
   line-height: 1.2;
+  border-radius: 999px;
 }
 .zoom-ctl input[type="range"] {
   width: 110px;
   padding: 0;
   accent-color: var(--accent);
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 .hint {
   color: var(--text-dim);
@@ -2040,10 +2418,19 @@ onBeforeUnmount(() => {
   height: 38px;
   display: flex;
   align-items: center;
+  gap: 8px;
   font-weight: 600;
   font-size: 14px;
+  letter-spacing: 0.02em;
   color: var(--text);
   pointer-events: none;
+}
+.day-header::before {
+  content: "";
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 .cell {
   position: absolute;
@@ -2051,13 +2438,13 @@ onBeforeUnmount(() => {
   left: 0;
   overflow: hidden;
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: 8px;
   background: var(--bg-soft);
   border: 1px solid var(--border);
   transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 .cell:hover {
-  border-color: var(--border-strong);
+  border-color: var(--accent-line);
   box-shadow: var(--shadow);
   z-index: 2;
 }
@@ -2142,22 +2529,28 @@ onBeforeUnmount(() => {
   z-index: 3;
   top: 8px;
   right: 8px;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: 12px;
-  background: rgba(0, 0, 0, 0.6);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  background: rgba(8, 9, 12, 0.62);
   color: #e6e8ee;
-  border: 1px solid var(--border);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 .batch-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 12px 18px;
   align-items: center;
   position: sticky;
-  top: 52px;
+  top: calc(var(--nav-h) + 10px);
   z-index: 20;
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow);
 }
 .select-box {
   position: absolute;
@@ -2225,7 +2618,7 @@ onBeforeUnmount(() => {
 .scrubber {
   position: fixed;
   right: 0;
-  top: 52px;
+  top: var(--nav-h);
   bottom: 0;
   width: 34px;
   z-index: 30;
@@ -2234,20 +2627,37 @@ onBeforeUnmount(() => {
   user-select: none;
   -webkit-user-select: none;
 }
-.scrubber::before {
-  content: "";
+.scrub-track {
   position: absolute;
-  right: 6px;
+  right: 5px;
   top: 8px;
   bottom: 8px;
-  width: 2px;
-  border-radius: 2px;
+  width: 6px;
+  border-radius: 999px;
   background: var(--border);
-  opacity: 0.7;
+  opacity: 0.55;
+  pointer-events: none;
+}
+.scrub-thumb {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-radius: 999px;
+  background: var(--text-dim);
+  opacity: 0.75;
+  transition: background 0.15s, opacity 0.15s;
+}
+.scrubber:hover .scrub-track {
+  opacity: 0.85;
+}
+.scrubber:hover .scrub-thumb,
+.scrubber.scrubbing .scrub-thumb {
+  background: var(--accent);
+  opacity: 1;
 }
 .tick {
   position: absolute;
-  right: 4px;
+  right: 14px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2296,6 +2706,38 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.date-badge {
+  position: fixed;
+  right: 44px;
+  transform: translateY(-50%);
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: var(--nav-bg);
+  border: 1px solid var(--accent-line);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.date-badge svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .back-top {
   position: fixed;
   right: 48px;
@@ -2340,8 +2782,10 @@ onBeforeUnmount(() => {
   max-height: calc(100vh - 32px);
   margin: 0 auto;
   padding: 12px;
-  border-radius: 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
   background: radial-gradient(120% 100% at 50% 38%, #23262e 0%, #121419 60%, #0b0c10 100%);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
 }
 .viewer-art :deep(.art-frame) {
   width: 100%;
@@ -2388,10 +2832,12 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 /* 看原图/漫画图按钮：文字胶囊，沿用 viewer-btn 毛玻璃风格 */
-.viewer-peek-btn {
+.viewer-btn.viewer-peek-btn {
   width: auto;
-  padding: 0 12px;
+  min-width: 52px;
+  padding: 0 13px;
   font-size: 13px;
+  white-space: nowrap;
   letter-spacing: 0.05em;
 }
 /* 原图覆盖层：盖在装裱图之上（信息面板 z 2 之下），松开即消失 */
@@ -2429,16 +2875,18 @@ onBeforeUnmount(() => {
 .download-link {
   padding: 6px 16px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
+  border-radius: var(--radius-sm);
+  background: var(--bg-softer);
   color: var(--text);
   text-decoration: none;
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 .download-link:hover {
   border-color: var(--accent);
   color: var(--accent);
+  background: var(--accent-soft);
 }
 .viewer-topbar {
   position: absolute;
@@ -2506,21 +2954,25 @@ onBeforeUnmount(() => {
   width: min(420px, 92vw);
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 18px 20px;
+  padding: 18px 20px 26px;
   background: var(--bg-soft);
   border-left: 1px solid var(--border);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
+  box-shadow: -16px 0 40px rgba(0, 0, 0, 0.45);
 }
 .viewer-info-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
 }
 .viewer-info-head h3 {
   margin: 0;
   font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2643,19 +3095,42 @@ onBeforeUnmount(() => {
 
 @media (max-width: 800px) {
   .photos-view {
-    padding: 10px 10px 60px;
-    gap: 10px;
-  }
-  .stats-bar {
-    gap: 6px 14px;
-    padding: 10px 12px;
-    font-size: 13px;
-  }
-  .stats {
+    padding: 12px 12px 60px;
     gap: 12px;
   }
-  .queues {
-    margin-left: 0;
+  .hero {
+    padding: 18px 18px;
+    border-radius: var(--radius);
+  }
+  .hero-btn {
+    padding: 8px 14px;
+  }
+  .date-badge {
+    right: 32px;
+    font-size: 12px;
+    padding: 5px 11px;
+  }
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat-card {
+    padding: 12px 13px;
+    gap: 10px;
+  }
+  .stat-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+  }
+  .stat-icon svg {
+    width: 17px;
+    height: 17px;
+  }
+  .stat-meta b {
+    font-size: 18px;
+  }
+  .queue-chip {
     font-size: 12px;
   }
   .filter-toggle {
@@ -2683,14 +3158,10 @@ onBeforeUnmount(() => {
     width: 100%;
     justify-content: space-between;
   }
-  .batch-bar {
-    top: 46px;
-  }
   .wall.padded {
     margin-right: 22px;
   }
   .scrubber {
-    top: 46px;
     width: 24px;
   }
   .tick-label {

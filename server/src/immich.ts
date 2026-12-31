@@ -1,5 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { Settings } from "./config.js";
-import { db } from "./db.js";
+import { DATA_DIR, db } from "./db.js";
 import { normalizeTakenAt, wallClock } from "./timeutil.js";
 
 export class ImmichError extends Error {}
@@ -103,23 +105,57 @@ function parseSearchResponse(data: unknown): { items: ImmichAsset[]; next: strin
 export interface SyncResult {
   scanned: number;
   upserted: number;
+  removed: number;
   addedIds: string[];
+}
+
+function removeMissingPhotos(remoteIds: Set<string>): number {
+  const stale = (db.prepare("SELECT id, immichId FROM photos").all() as Array<{
+    id: number;
+    immichId: string;
+  }>).filter((photo) => !remoteIds.has(photo.immichId));
+  if (stale.length === 0) return 0;
+
+  db.transaction(() => {
+    for (let i = 0; i < stale.length; i += 500) {
+      const ids = stale.slice(i, i + 500).map((photo) => photo.id);
+      const placeholders = ids.map(() => "?").join(",");
+      db.prepare(`DELETE FROM compose_feedback WHERE photoId IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM audit_feedback WHERE photoId IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM memory_shown WHERE photoId IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM photos WHERE id IN (${placeholders})`).run(...ids);
+    }
+  })();
+
+  for (const photo of stale) {
+    fs.rmSync(path.join(DATA_DIR, "cartoon", `${photo.id}.jpg`), { force: true });
+    for (const size of ["preview", "thumbnail"]) {
+      for (const ext of ["webp", "jpg", "png"]) {
+        const key = `${photo.immichId}:${size}`.replace(/[^\w-]/g, "_");
+        fs.rmSync(path.join(DATA_DIR, "thumb-cache", `${key}.${ext}`), { force: true });
+      }
+    }
+  }
+  return stale.length;
 }
 
 /**
  * 全量同步：POST /api/search/metadata 分页拉取。
  * Immich 的下一页令牌在 assets.nextPage（页码字符串，请求体回传 page）或
  * assets.nextCursor（不透明游标，回传 cursor），两种形态都兼容。
- * updatedAfter 可选（增量）。
+ * updatedAfter 可选（增量）；仅完整全量同步会清理远端已删除的照片。
  */
 export async function syncAssets(settings: Settings, updatedAfter?: string): Promise<SyncResult> {
   let nextPage: number | null = null;
   let nextCursor: string | null = null;
   let scanned = 0;
+  let completed = false;
   const addedIds: string[] = [];
+  const remoteIds = new Set<string>();
   let upserted = 0;
   const upsertOne = (a: ImmichAsset): void => {
     if (a.type && a.type !== "IMAGE") return; // 防御：视频/音频等资产不进入照片墙
+    remoteIds.add(a.id);
     const isNew = upsertPhoto(a);
     upserted++;
     if (isNew) addedIds.push(a.id);
@@ -140,7 +176,10 @@ export async function syncAssets(settings: Settings, updatedAfter?: string): Pro
       for (const a of items) upsertOne(a);
     })();
     scanned += items.length;
-    if (!next || items.length === 0) break;
+    if (!next || items.length === 0) {
+      completed = true;
+      break;
+    }
     // 页码形态（如 "2"）回传 page；其余按游标处理
     if (/^\d+$/.test(next)) {
       nextPage = Number(next);
@@ -151,7 +190,9 @@ export async function syncAssets(settings: Settings, updatedAfter?: string): Pro
     }
   }
 
-  return { scanned, upserted, addedIds };
+  const removed = !updatedAfter && completed ? removeMissingPhotos(remoteIds) : 0;
+  if (removed > 0) console.log(`[sync] 已清理 Immich 中不存在的照片 ${removed} 张`);
+  return { scanned, upserted, removed, addedIds };
 }
 
 /** 返回是否为新记录（true 时调用方应把照片放入 audit 队列） */

@@ -2,9 +2,15 @@
 # 数据（SQLite 库 / 漫画图 / 自定义字体）全部在 /app/server/data，挂载卷即可持久化。
 
 # ---------- 构建阶段：装依赖、编译前后端、裁剪生产依赖 ----------
-FROM docker.m.daocloud.io/library/node:20-bookworm-slim AS build
+FROM docker.1ms.run/library/node:20-bookworm-slim AS build
 # better-sqlite3 / sharp 优先用预编译二进制；下载不到时源码编译兜底需要这套工具链
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+# NAS 在国内，deb.debian.org 很慢，apt 源切到清华镜像
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources; \
+    else \
+      sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list; \
+    fi \
+ && apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
  && rm -rf /var/lib/apt/lists/*
 RUN corepack enable \
  && pnpm config set registry https://registry.npmmirror.com
@@ -25,7 +31,7 @@ RUN pnpm --filter server build && pnpm --filter web build
 RUN pnpm deploy --filter=server --prod /prod/server
 
 # ---------- 运行阶段 ----------
-FROM docker.m.daocloud.io/library/node:20-bookworm-slim
+FROM docker.1ms.run/library/node:20-bookworm-slim
 ENV NODE_ENV=production \
     TZ=Asia/Shanghai \
     PORT=3000

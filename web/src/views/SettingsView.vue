@@ -683,16 +683,18 @@ async function onLogout(): Promise<void> {
 
 <style scoped>
 .settings-view {
-  padding: 16px 24px 60px;
-  max-width: 860px;
+  padding: 24px 28px 86px;
+  max-width: 920px;
   margin: 0 auto;
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
 }
 h2 {
-  margin: 4px 0;
+  margin: 2px 0;
+  font-size: 22px;
+  letter-spacing: 0.02em;
 }
 .state {
   padding: 40px;
@@ -700,26 +702,41 @@ h2 {
   color: var(--text-dim);
 }
 .group {
-  padding: 16px 20px 20px;
+  padding: 20px 22px 22px;
 }
 .group h3 {
-  margin: 0 0 12px;
-  color: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
   font-size: 15px;
+  letter-spacing: 0.03em;
+}
+.group h3::before {
+  content: "";
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 .row {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 .row > span:first-child {
-  width: 120px;
+  width: 128px;
   flex-shrink: 0;
   color: var(--text-dim);
+  font-size: 13px;
 }
 .row input:not([type="checkbox"]):not([type="file"]),
-.row textarea {
+.row textarea,
+.row select {
   flex: 1;
   min-width: 0;
 }
@@ -736,13 +753,18 @@ h2 {
 }
 .row.two {
   display: flex;
-  gap: 24px;
+  gap: 16px 24px;
   flex-wrap: wrap;
 }
 .row.two label {
   display: flex;
   align-items: center;
   gap: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.row.two label > span {
+  white-space: nowrap;
 }
 .row.two input[type="number"] {
   width: 90px;
@@ -752,16 +774,18 @@ h2 {
   min-width: 0;
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
   overflow-x: auto;
   white-space: nowrap;
   font-size: 13px;
+  color: var(--accent);
 }
 .hint {
   color: var(--text-dim);
   font-size: 12px;
-  margin: 4px 0 0 132px;
+  line-height: 1.7;
+  margin: 4px 0 12px 140px;
 }
 .hint.warn {
   color: var(--danger);
@@ -830,12 +854,13 @@ h2 {
 }
 .memory-text {
   margin: 0;
-  padding: 10px 12px;
+  padding: 12px 14px;
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  line-height: 1.7;
+  border-radius: 10px;
+  line-height: 1.75;
   white-space: pre-wrap;
+  font-size: 13px;
 }
 .memory-text.dim {
   color: var(--text-dim);
@@ -844,14 +869,50 @@ h2 {
   display: flex;
   align-items: center;
   gap: 14px;
+  position: sticky;
+  bottom: 16px;
+  z-index: 5;
+  padding: 12px 16px;
+  border-radius: var(--radius);
+  background: var(--nav-bg);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow);
 }
 .big {
   padding: 8px 28px;
 }
+.msg {
+  font-size: 13px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(224, 108, 108, 0.1);
+  border: 1px solid rgba(224, 108, 108, 0.3);
+}
 .msg.ok {
   color: var(--ok);
+  background: rgba(108, 201, 143, 0.1);
+  border-color: rgba(108, 201, 143, 0.3);
 }
 .msg:not(.ok) {
   color: var(--danger);
+}
+@media (max-width: 640px) {
+  .settings-view {
+    padding: 14px 12px 70px;
+  }
+  .group {
+    padding: 16px 14px;
+  }
+  .row {
+    flex-wrap: wrap;
+  }
+  .row > span:first-child {
+    width: 100%;
+  }
+  .hint {
+    margin-left: 0;
+  }
 }
 </style>
